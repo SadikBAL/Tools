@@ -830,9 +830,10 @@ void PrintProgress(const std::string& label, int percent)
 
     std::string pct = std::to_string(percent) + "%";
     std::ostringstream bar;
-    bar << "\r  " << label << " " << COL_CYAN << "[";
-    for (int i = 0; i < PROGRESS_BAR_WIDTH; ++i) bar << (i < filled ? "#" : ".");
-    bar << "]" << COL_RESET << " " << COL_WHITE
+    bar << "\r  " << label << " " << COL_CYAN;
+    // UTF-8 bytes for U+25B0 (filled) / U+25B1 (empty); console is set to CP_UTF8 in main
+    for (int i = 0; i < PROGRESS_BAR_WIDTH; ++i) bar << (i < filled ? "\xE2\x96\xB0" : "\xE2\x96\xB1");
+    bar << COL_RESET << " " << COL_WHITE
         << std::string(4 - pct.size(), ' ') << pct << COL_RESET;
     std::cout << bar.str() << std::flush;
 }
@@ -909,8 +910,9 @@ bool BuildCrashReporter(const fs::path& startPath)
     return true;
 }
 
-// Builds <ProjectName>Editor Win64 Development through the engine's UnrealBuildTool.
-bool BuildProject(const fs::path& startPath)
+// Builds <ProjectName>[Editor] Win64 <config> through the engine's UnrealBuildTool.
+// Test/Shipping only exist for the game target, so those pass editorTarget = false.
+bool BuildProject(const fs::path& startPath, const std::string& config = "Development", bool editorTarget = true)
 {
     fs::path uproject = FindUprojectFile(startPath);
     if (uproject.empty())
@@ -937,11 +939,12 @@ bool BuildProject(const fs::path& startPath)
 
     if (!BuildCrashReporter(startPath)) return false;
 
-    std::string target = uproject.stem().string() + "Editor";
+    std::string target = uproject.stem().string() + (editorTarget ? "Editor" : "");
     std::wstring wtarget(target.begin(), target.end()); // safe: target names are ASCII
+    std::wstring wconfig(config.begin(), config.end()); // safe: config names are ASCII
 
-    std::cout << COL_CYAN << "  Building " << target << " (Win64 Development)" << COL_RESET << "\n";
-    std::wstring args = wtarget + L" Win64 Development \"" + uproject.wstring() +
+    std::cout << COL_CYAN << "  Building " << target << " (Win64 " << config << ")" << COL_RESET << "\n";
+    std::wstring args = wtarget + L" Win64 " + wconfig + L" \"" + uproject.wstring() +
                         L"\" -WaitMutex -NoUBTMakefiles";
 
     const std::string label = "Compiling";
@@ -1069,9 +1072,12 @@ void PrintMenu(const std::vector<GroupInfo>& groups, const fs::path& startPath)
     std::cout << COL_YELLOW << "  a" << COL_RESET << "  - Select all\n";
     std::cout << COL_YELLOW << "  n" << COL_RESET << "  - Deselect all\n";
     std::cout << COL_YELLOW << "  c" << COL_RESET << "  - Clean selected\n";
-    std::cout << COL_YELLOW << "  b" << COL_RESET << "  - Clean + Generate + Build + Open project (Clean Build)\n";
+    std::cout << COL_YELLOW << "  b" << COL_RESET << "  - Clean (Development) + Generate + Build + Open project (Clean Build)\n";
     std::cout << COL_YELLOW << "  g" << COL_RESET << "  - Generate project files\n";
-    std::cout << COL_YELLOW << "  u" << COL_RESET << "  - Build editor (UnrealBuildTool)\n";
+    std::cout << COL_YELLOW << "  u" << COL_RESET << "  - Build editor (Development)\n";
+    std::cout << COL_YELLOW << "  ud" << COL_RESET << " - Build editor (DebugGame)\n";
+    std::cout << COL_YELLOW << "  ut" << COL_RESET << " - Build game (Test)\n";
+    std::cout << COL_YELLOW << "  us" << COL_RESET << " - Build game (Shipping)\n";
     std::cout << COL_YELLOW << "  r" << COL_RESET << "  - Refresh\n";
     std::cout << COL_YELLOW << "  q" << COL_RESET << "  - Quit\n";
     std::cout << "\n";
@@ -1119,10 +1125,19 @@ int main()
             continue;
         }
 
-        if (line == "u" || line == "U")
+        // u = editor Development, ud = editor DebugGame, ut/us = game Test/Shipping
+        std::string lower = line;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) { return (char)std::tolower(ch); });
+        if (lower == "u" || lower == "ud" || lower == "ut" || lower == "us")
         {
+            std::string config = "Development";
+            bool editorTarget  = true;
+            if      (lower == "ud") config = "DebugGame";
+            else if (lower == "ut") { config = "Test";     editorTarget = false; }
+            else if (lower == "us") { config = "Shipping"; editorTarget = false; }
+
             std::cout << "\n";
-            try { BuildProject(startPath); } catch (...) {}
+            try { BuildProject(startPath, config, editorTarget); } catch (...) {}
             std::cout << COL_GREY << "\n  Press Enter to continue..." << COL_RESET;
             std::getline(std::cin, line);
             try { groups = FindTargetFolders(startPath); } catch (...) {}
