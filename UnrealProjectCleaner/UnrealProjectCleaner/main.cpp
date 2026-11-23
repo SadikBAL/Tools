@@ -532,11 +532,6 @@ void GenerateProjectFiles(const fs::path& uprojectPath)
     else std::cout << COL_RED << "  [!] Failed to generate project files." << COL_RESET << "\n";
 }
 
-void OpenUproject(const fs::path& uprojectPath)
-{
-    ShellExecuteW(nullptr, L"open", uprojectPath.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-}
-
 void CleanSelected(std::vector<GroupInfo>& groups, const fs::path& startPath)
 {
     // Plugin group names — used to protect their subdirs inside the project root Intermediate
@@ -1072,8 +1067,7 @@ void PrintMenu(const std::vector<GroupInfo>& groups, const fs::path& startPath)
     std::cout << COL_YELLOW << "  a" << COL_RESET << "  - Select all\n";
     std::cout << COL_YELLOW << "  n" << COL_RESET << "  - Deselect all\n";
     std::cout << COL_YELLOW << "  c" << COL_RESET << "  - Clean selected\n";
-    std::cout << COL_YELLOW << "  b" << COL_RESET << "  - Clean (Development) + Generate + Build + Open project (Clean Build)\n";
-    std::cout << COL_YELLOW << "  g" << COL_RESET << "  - Generate project files\n";
+    std::cout << COL_YELLOW << "  b" << COL_RESET << "  - Regenerate project files\n";
     std::cout << COL_YELLOW << "  u" << COL_RESET << "  - Build editor (Development)\n";
     std::cout << COL_YELLOW << "  ud" << COL_RESET << " - Build editor (DebugGame)\n";
     std::cout << COL_YELLOW << "  ut" << COL_RESET << " - Build game (Test)\n";
@@ -1082,7 +1076,121 @@ void PrintMenu(const std::vector<GroupInfo>& groups, const fs::path& startPath)
     std::cout << COL_YELLOW << "  q" << COL_RESET << "  - Quit\n";
     std::cout << "\n";
     std::cout << COL_GREY << "  Type a number to toggle (space-separated for multiple)\n" << COL_RESET;
+    std::cout << COL_GREY << "  Chain commands with -> to run them in order, e.g. 1 -> c -> ud\n" << COL_RESET;
     std::cout << "\n" << COL_WHITE << "Input: " << COL_RESET;
+}
+
+// ----------------------------------------------------------------
+// Command execution (single commands and "a -> b -> c" chains)
+// ----------------------------------------------------------------
+
+enum class CmdResult { Ok, Failed, Quit };
+
+static std::string TrimLower(std::string s)
+{
+    if (s.rfind("\xEF\xBB\xBF", 0) == 0) s.erase(0, 3); // UTF-8 BOM from piped input
+    size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return {};
+    size_t e = s.find_last_not_of(" \t\r\n");
+    std::string out = s.substr(b, e - b + 1);
+    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char ch) { return (char)std::tolower(ch); });
+    return out;
+}
+
+// Splits "1 -> c -> ud" into {"1", "c", "ud"}; empty steps are dropped
+static std::vector<std::string> SplitChain(const std::string& line)
+{
+    std::vector<std::string> steps;
+    size_t pos = 0;
+    while (true)
+    {
+        size_t arrow = line.find("->", pos);
+        std::string part = TrimLower(line.substr(pos, arrow == std::string::npos ? std::string::npos : arrow - pos));
+        if (!part.empty()) steps.push_back(part);
+        if (arrow == std::string::npos) break;
+        pos = arrow + 2;
+    }
+    return steps;
+}
+
+static bool IsBuildCommand(const std::string& cmd)
+{
+    return cmd == "u" || cmd == "ud" || cmd == "ut" || cmd == "us";
+}
+
+static void PauseForEnter()
+{
+    std::string dummy;
+    std::cout << COL_GREY << "\n  Press Enter to continue..." << COL_RESET;
+    std::getline(std::cin, dummy);
+}
+
+// strict=true (chain mode): unknown commands / invalid numbers count as failure so the chain stops
+static CmdResult RunCommand(const std::string& cmd, std::vector<GroupInfo>& groups,
+                            const fs::path& startPath, bool strict)
+{
+    if (cmd == "q") return CmdResult::Quit;
+    if (cmd == "a") { for (auto& g : groups) if (g.totalCount() > 0) g.selected = true; return CmdResult::Ok; }
+    if (cmd == "n") { for (auto& g : groups) g.selected = false; return CmdResult::Ok; }
+    if (cmd == "r") { try { groups = FindTargetFolders(startPath); } catch (...) {} return CmdResult::Ok; }
+
+    if (cmd == "c")
+    {
+        try { CleanSelected(groups, startPath); } catch (...) {}
+        try { groups = FindTargetFolders(startPath); } catch (...) {}
+        return CmdResult::Ok;
+    }
+
+    if (cmd == "b")
+    {
+        // Regenerate Unreal project files: drop the stale .sln, then let
+        // UnrealVersionSelector rebuild the .sln and Intermediate/ProjectFiles
+        std::cout << "\n";
+        DeleteSlnFiles(startPath);
+        RunGenerateProjectFiles(startPath);
+        try { groups = FindTargetFolders(startPath); } catch (...) {}
+        return CmdResult::Ok;
+    }
+
+    // u = editor Development, ud = editor DebugGame, ut/us = game Test/Shipping
+    if (IsBuildCommand(cmd))
+    {
+        std::string config = "Development";
+        bool editorTarget  = true;
+        if      (cmd == "ud") config = "DebugGame";
+        else if (cmd == "ut") { config = "Test";     editorTarget = false; }
+        else if (cmd == "us") { config = "Shipping"; editorTarget = false; }
+
+        std::cout << "\n";
+        bool ok = false;
+        try { ok = BuildProject(startPath, config, editorTarget); } catch (...) {}
+        try { groups = FindTargetFolders(startPath); } catch (...) {}
+        return ok ? CmdResult::Ok : CmdResult::Failed;
+    }
+
+    // Numbers - toggle selection (space-separated for multiple)
+    std::istringstream iss(cmd);
+    std::string token;
+    bool anyInvalid = false;
+    while (iss >> token)
+    {
+        try
+        {
+            size_t used = 0;
+            int idx = std::stoi(token, &used) - 1;
+            if (used == token.size() && idx >= 0 && idx < (int)groups.size() && groups[idx].totalCount() > 0)
+                groups[idx].selected = !groups[idx].selected;
+            else
+                anyInvalid = true;
+        }
+        catch (...) { anyInvalid = true; }
+    }
+    if (strict && anyInvalid)
+    {
+        std::cout << COL_RED << "  [!] Unknown command or invalid entry: " << cmd << COL_RESET << "\n";
+        return CmdResult::Failed;
+    }
+    return CmdResult::Ok;
 }
 
 // ----------------------------------------------------------------
@@ -1104,85 +1212,39 @@ int main()
     while (true)
     {
         PrintMenu(groups, startPath);
-        std::getline(std::cin, line);
+        if (!std::getline(std::cin, line)) break;
 
-        if (line == "q" || line == "Q") break;
-
-        if (line == "a" || line == "A") { for (auto& g : groups) if (g.totalCount() > 0) g.selected = true;  continue; }
-        if (line == "n" || line == "N") { for (auto& g : groups) g.selected = false; continue; }
-        if (line == "r" || line == "R") { groups = FindTargetFolders(startPath); continue; }
-
-        if (line == "c" || line == "C")
+        // Single command: original behaviour
+        auto steps = SplitChain(line);
+        if (steps.size() <= 1)
         {
-            try { CleanSelected(groups, startPath); } catch (...) {}
-            try { groups = FindTargetFolders(startPath); } catch (...) {}
+            std::string cmd = steps.empty() ? std::string() : steps[0];
+            CmdResult res = RunCommand(cmd, groups, startPath, /*strict*/ false);
+            if (res == CmdResult::Quit) break;
+            if (IsBuildCommand(cmd)) PauseForEnter();
             continue;
         }
 
-        if (line == "g" || line == "G")
+        // Chain: "1 -> c -> ud" runs each step in order, each waiting for the previous one
+        bool quit = false, aborted = false;
+        for (size_t i = 0; i < steps.size(); ++i)
         {
-            RunGenerateProjectFiles(startPath);
-            continue;
-        }
-
-        // u = editor Development, ud = editor DebugGame, ut/us = game Test/Shipping
-        std::string lower = line;
-        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) { return (char)std::tolower(ch); });
-        if (lower == "u" || lower == "ud" || lower == "ut" || lower == "us")
-        {
-            std::string config = "Development";
-            bool editorTarget  = true;
-            if      (lower == "ud") config = "DebugGame";
-            else if (lower == "ut") { config = "Test";     editorTarget = false; }
-            else if (lower == "us") { config = "Shipping"; editorTarget = false; }
-
-            std::cout << "\n";
-            try { BuildProject(startPath, config, editorTarget); } catch (...) {}
-            std::cout << COL_GREY << "\n  Press Enter to continue..." << COL_RESET;
-            std::getline(std::cin, line);
-            try { groups = FindTargetFolders(startPath); } catch (...) {}
-            continue;
-        }
-
-        if (line == "b" || line == "B")
-        {
-            try { CleanSelected(groups, startPath); } catch (...) {}
-            RunGenerateProjectFiles(startPath);
-
-            // Don't open the editor on a failed build — it would load stale or missing binaries
-            bool built = false;
-            try { built = BuildProject(startPath); } catch (...) {}
-            if (built)
+            std::cout << "\n" << COL_CYAN << COL_BOLD << "[" << (i + 1) << "/" << steps.size() << "] > "
+                      << steps[i] << COL_RESET << "\n";
+            CmdResult res = RunCommand(steps[i], groups, startPath, /*strict*/ true);
+            if (res == CmdResult::Quit) { quit = true; break; }
+            if (res == CmdResult::Failed)
             {
-                fs::path uproject = FindUprojectFile(startPath);
-                if (!uproject.empty())
-                {
-                    std::cout << COL_CYAN << "  Opening project: " << uproject.filename().string() << COL_RESET << "\n";
-                    OpenUproject(uproject);
-                }
+                std::cout << COL_RED << "  [!] Step " << (i + 1) << " (" << steps[i]
+                          << ") failed. Remaining steps skipped." << COL_RESET << "\n";
+                aborted = true;
+                break;
             }
-            else
-            {
-                std::cout << COL_GREY << "\n  Press Enter to continue..." << COL_RESET;
-                std::getline(std::cin, line);
-            }
-            try { groups = FindTargetFolders(startPath); } catch (...) {}
-            continue;
         }
-
-        // Numbers - toggle selection
-        std::istringstream iss(line);
-        std::string token;
-        while (iss >> token)
-        {
-            try
-            {
-                int idx = std::stoi(token) - 1;
-                if (idx >= 0 && idx < (int)groups.size() && groups[idx].totalCount() > 0)
-                    groups[idx].selected = !groups[idx].selected;
-            }
-            catch (...) {}
-        }
+        if (quit) break;
+        std::cout << "\n" << (aborted ? COL_RED : COL_GREEN)
+                  << (aborted ? "  Chain stopped." : "  Chain finished.") << COL_RESET;
+        PauseForEnter();
     }
 
     return 0;
