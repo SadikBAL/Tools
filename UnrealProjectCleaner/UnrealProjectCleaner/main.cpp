@@ -8,9 +8,15 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <thread>
+#include <atomic>
+#include <chrono>
+#include <map>
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <wincred.h>
+#pragma comment(lib, "Advapi32.lib")
 
 namespace fs = std::filesystem;
 
@@ -737,17 +743,12 @@ fs::path ResolveEngineRootInteractive(const std::string& assoc)
 // Build
 // ----------------------------------------------------------------
 
-// Runs a batch file through cmd.exe, capturing stdout+stderr line by line.
+// Runs a command line, capturing stdout+stderr line by line.
 // Output goes to onLine instead of the console, so the caller renders its own progress.
 // Returns the process exit code, or -1 if the process could not be started.
-int RunBatchCaptured(const fs::path& batFile, const std::wstring& args, const fs::path& workingDir,
-                     const std::function<void(const std::string&)>& onLine)
+int RunProcessCaptured(const std::wstring& cmdLine, const fs::path& workingDir,
+                       const std::function<void(const std::string&)>& onLine)
 {
-    // cmd /c "<bat>" <args> — the outer quotes keep cmd from mangling paths with spaces
-    std::wstring cmdLine = L"cmd.exe /c \"\"" + batFile.wstring() + L"\"";
-    if (!args.empty()) cmdLine += L" " + args;
-    cmdLine += L"\"";
-
     SECURITY_ATTRIBUTES sa = {};
     sa.nLength        = sizeof(sa);
     sa.bInheritHandle = TRUE;
@@ -803,6 +804,17 @@ int RunBatchCaptured(const fs::path& batFile, const std::wstring& args, const fs
     CloseHandle(pi.hProcess);
     CloseHandle(readEnd);
     return (int)exitCode;
+}
+
+// Runs a batch file through cmd.exe (see RunProcessCaptured)
+int RunBatchCaptured(const fs::path& batFile, const std::wstring& args, const fs::path& workingDir,
+                     const std::function<void(const std::string&)>& onLine)
+{
+    // cmd /c "<bat>" <args> — the outer quotes keep cmd from mangling paths with spaces
+    std::wstring cmdLine = L"cmd.exe /c \"\"" + batFile.wstring() + L"\"";
+    if (!args.empty()) cmdLine += L" " + args;
+    cmdLine += L"\"";
+    return RunProcessCaptured(cmdLine, workingDir, onLine);
 }
 
 // ----------------------------------------------------------------
@@ -982,6 +994,459 @@ bool BuildProject(const fs::path& startPath, const std::string& config = "Develo
 }
 
 // ----------------------------------------------------------------
+// Merge (port of merge-branches.bat)
+// ----------------------------------------------------------------
+//
+// 1. Pre-check: git version, clean tree, fetch, every branch exists and is not behind origin.
+// 2. Conflict check: every merge is replayed in memory ("git merge-tree --write-tree" on
+//    virtual commits). If anything conflicts, the steps and files are listed and nothing is merged.
+// 3. Merge: the merges are done locally, in order.
+// 4. Push: every target branch is pushed to origin.
+
+// Edit only here. "src -> dst" means: merge src INTO dst. Keep the order.
+struct MergeStep { std::string src, dst; };
+const std::vector<std::string> MERGE_BRANCHES      = { "master", "ArtRaiders", "CodeDivers", "AudioDesign" };
+const std::vector<std::string> MERGE_PUSH_BRANCHES = { "master", "CodeDivers", "AudioDesign", "ArtRaiders" };
+const std::vector<MergeStep>   MERGE_STEPS = {
+    { "ArtRaiders",  "master"      },
+    { "CodeDivers",  "master"      },
+    { "AudioDesign", "master"      },
+    { "master",      "CodeDivers"  },
+    { "master",      "AudioDesign" },
+    { "master",      "ArtRaiders"  },
+};
+
+struct GitOut
+{
+    int code = -1;
+    std::vector<std::string> lines;
+    std::string First() const { return lines.empty() ? std::string() : lines.front(); }
+
+    // stderr is merged into lines, so a warning can come before the object id
+    // (e.g. commit-tree's "duplicate parent ignored"). Returns the index of the first
+    // line that is a SHA-1/SHA-256 object id, or npos.
+    size_t HashIndex() const
+    {
+        for (size_t i = 0; i < lines.size(); ++i)
+        {
+            const std::string& l = lines[i];
+            if ((l.size() == 40 || l.size() == 64) &&
+                std::all_of(l.begin(), l.end(), [](char c) { return isxdigit((unsigned char)c) != 0; }))
+                return i;
+        }
+        return std::string::npos;
+    }
+    std::string Hash() const { size_t i = HashIndex(); return i == std::string::npos ? std::string() : lines[i]; }
+};
+
+// Runs "git <args>" in repo. args are ASCII (branch names, hashes, flags).
+GitOut RunGit(const fs::path& repo, const std::string& args)
+{
+    GitOut out;
+    std::wstring cmd = L"git " + std::wstring(args.begin(), args.end());
+    out.code = RunProcessCaptured(cmd, repo, [&](const std::string& l) { out.lines.push_back(l); });
+    return out;
+}
+
+// Sets environment variables for this process (inherited by git) and restores them on exit
+struct ScopedEnv
+{
+    std::vector<std::pair<std::wstring, std::wstring>> saved; // name, old value ("" = unset)
+    std::vector<bool> existed;
+    void Set(const std::wstring& name, const std::wstring& value)
+    {
+        std::wstring old = ReadEnvVar(name);
+        existed.push_back(GetEnvironmentVariableW(name.c_str(), nullptr, 0) != 0);
+        saved.push_back({ name, old });
+        SetEnvironmentVariableW(name.c_str(), value.c_str());
+    }
+    ~ScopedEnv()
+    {
+        for (size_t i = saved.size(); i-- > 0;)
+            SetEnvironmentVariableW(saved[i].first.c_str(), existed[i] ? saved[i].second.c_str() : nullptr);
+    }
+};
+
+enum class StepStatus { Ok, Conflict, Failed };
+
+// Prints each step as one line with an animated spinner while it runs,
+// then replaces the spinner with the result:  ✓ [ 5/26] Fetching origin (2.1s)
+class StepProgress
+{
+public:
+    explicit StepProgress(int total) : total_(total) {}
+
+    // work fills `details` with lines to show under the step (errors, conflicting files)
+    StepStatus Run(const std::string& label, const std::function<StepStatus(std::vector<std::string>&)>& work)
+    {
+        ++index_;
+        std::string counter = Counter();
+        auto start = std::chrono::steady_clock::now();
+        auto elapsed = [&] {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        };
+
+        std::atomic<bool> done{ false };
+        std::thread spinner([&] {
+            static const char* frames[] = { "\xE2\xA0\x8B", "\xE2\xA0\x99", "\xE2\xA0\xB9", "\xE2\xA0\xB8",
+                                            "\xE2\xA0\xBC", "\xE2\xA0\xB4", "\xE2\xA0\xA6", "\xE2\xA0\xA7",
+                                            "\xE2\xA0\x87", "\xE2\xA0\x8F" };
+            int f = 0;
+            while (!done)
+            {
+                std::ostringstream s;
+                s << "\r  " << COL_CYAN << frames[f++ % 10] << COL_RESET << " " << COL_GREY << counter
+                  << COL_RESET << " " << label << COL_GREY << " (" << FormatSeconds(elapsed()) << ")"
+                  << COL_RESET << "\033[K";
+                std::cout << s.str() << std::flush;
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            }
+        });
+
+        std::vector<std::string> details;
+        StepStatus st = StepStatus::Failed;
+        try { st = work(details); }
+        catch (...) { details.push_back("Unexpected error."); }
+
+        done = true;
+        spinner.join();
+
+        const char* col  = st == StepStatus::Ok ? COL_GREEN : st == StepStatus::Conflict ? COL_YELLOW : COL_RED;
+        const char* mark = st == StepStatus::Ok ? "\xE2\x9C\x93" : st == StepStatus::Conflict ? "!" : "\xE2\x9C\x97";
+        std::cout << "\r  " << col << mark << COL_RESET << " " << COL_GREY << counter << COL_RESET << " "
+                  << label << COL_GREY << " (" << FormatSeconds(elapsed()) << ")" << COL_RESET;
+        if (st == StepStatus::Conflict) std::cout << COL_YELLOW << "  CONFLICT" << COL_RESET;
+        std::cout << "\033[K\n";
+        for (const auto& d : details)
+            if (!d.empty()) std::cout << "      " << (st == StepStatus::Failed ? COL_RED : COL_GREY) << d << COL_RESET << "\n";
+        return st;
+    }
+
+    static void Phase(const std::string& title)
+    {
+        std::cout << "\n" << COL_WHITE << COL_BOLD << "  == " << title << " ==" << COL_RESET << "\n";
+    }
+
+private:
+    std::string Counter() const
+    {
+        std::string n = std::to_string(index_), t = std::to_string(total_);
+        return "[" + std::string(t.size() - std::min(t.size(), n.size()), ' ') + n + "/" + t + "]";
+    }
+    static std::string FormatSeconds(double s)
+    {
+        std::ostringstream o;
+        o.setf(std::ios::fixed);
+        o.precision(1);
+        o << s << "s";
+        return o.str();
+    }
+    int total_;
+    int index_ = 0;
+};
+
+// Keeps the last n lines of git output for a failure message
+static std::vector<std::string> Tail(const std::vector<std::string>& lines, size_t n = 8)
+{
+    if (lines.size() <= n) return lines;
+    return std::vector<std::string>(lines.end() - n, lines.end());
+}
+
+// --- One-time access password for the merge command -----------------------
+// Asked once; when correct, a marker is saved in Windows Credential Manager
+// (Control Panel > Credential Manager > Windows Credentials) and never asked again.
+// Deleting that entry makes it ask again. Not meant as real protection.
+const char*    MERGE_PASSWORD     = "benadminim";
+const wchar_t* MERGE_CRED_TARGET  = L"UnrealProjectCleaner/MergeAccess";
+const char*    MERGE_CRED_MARKER  = "granted";
+
+static bool HasMergeAccess()
+{
+    PCREDENTIALW cred = nullptr;
+    if (!CredReadW(MERGE_CRED_TARGET, CRED_TYPE_GENERIC, 0, &cred)) return false;
+    std::string blob(reinterpret_cast<const char*>(cred->CredentialBlob), cred->CredentialBlobSize);
+    CredFree(cred);
+    return blob == MERGE_CRED_MARKER;
+}
+
+static void SaveMergeAccess()
+{
+    CREDENTIALW cred = {};
+    cred.Type               = CRED_TYPE_GENERIC;
+    cred.TargetName         = const_cast<LPWSTR>(MERGE_CRED_TARGET);
+    cred.CredentialBlobSize = (DWORD)strlen(MERGE_CRED_MARKER);
+    cred.CredentialBlob     = reinterpret_cast<LPBYTE>(const_cast<char*>(MERGE_CRED_MARKER));
+    cred.Persist            = CRED_PERSIST_LOCAL_MACHINE;
+    cred.UserName           = const_cast<LPWSTR>(L"merge");
+    CredWriteW(&cred, 0);
+}
+
+// Reads a line without echoing it; prints * per character
+static std::string ReadHidden()
+{
+    HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode = 0;
+    bool console = GetConsoleMode(hIn, &mode) != 0;
+    if (console) SetConsoleMode(hIn, mode & ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT));
+
+    std::string s;
+    if (!console) { std::getline(std::cin, s); return s; } // piped input
+
+    while (true)
+    {
+        wchar_t ch = 0;
+        DWORD read = 0;
+        if (!ReadConsoleW(hIn, &ch, 1, &read, nullptr) || read == 0) break;
+        if (ch == L'\r' || ch == L'\n') break;
+        if (ch == L'\b') { if (!s.empty()) { s.pop_back(); std::cout << "\b \b" << std::flush; } continue; }
+        if (ch < 32 || ch > 126) continue;
+        s += (char)ch;
+        std::cout << '*' << std::flush;
+    }
+    SetConsoleMode(hIn, mode);
+    std::cout << "\n";
+    return s;
+}
+
+static bool EnsureMergeAccess()
+{
+    if (HasMergeAccess()) return true;
+    std::cout << COL_WHITE << "  Password: " << COL_RESET;
+    std::string pw = ReadHidden();
+    if (!pw.empty() && pw.back() == '\r') pw.pop_back();
+    if (pw != MERGE_PASSWORD)
+    {
+        std::cout << COL_RED << "  [!] Yetki yok." << COL_RESET << "\n";
+        return false;
+    }
+    SaveMergeAccess();
+    std::cout << COL_GREEN << "  Access granted. You won't be asked again on this PC." << COL_RESET << "\n\n";
+    return true;
+}
+
+bool MergeBranches(const fs::path& startPath)
+{
+    if (!EnsureMergeAccess()) return false;
+
+    // Use the Windows certificate store (schannel) for these git calls only — antivirus / corporate
+    // proxies put their root cert there and OpenSSL fails otherwise. Nobody's git config changes.
+    // GIT_TERMINAL_PROMPT=0: git output is captured, so a hidden terminal prompt would hang forever.
+    // Credential Manager's own window still works.
+    ScopedEnv env;
+    env.Set(L"GIT_CONFIG_COUNT", L"1");
+    env.Set(L"GIT_CONFIG_KEY_0", L"http.sslBackend");
+    env.Set(L"GIT_CONFIG_VALUE_0", L"schannel");
+    env.Set(L"GIT_TERMINAL_PROMPT", L"0");
+
+    const int total = 5 + (int)MERGE_BRANCHES.size() + 2 * (int)MERGE_STEPS.size() + 1
+                    + (int)MERGE_PUSH_BRANCHES.size();
+    StepProgress p(total);
+
+    std::cout << COL_CYAN << COL_BOLD << "  Merge branches" << COL_RESET << "\n";
+
+    auto preFail = [] {
+        std::cout << "\n" << COL_RED << "  [!] Pre-check failed. Nothing was merged." << COL_RESET << "\n";
+        return false;
+    };
+
+    // --- Pre-check ------------------------------------------------------------
+    StepProgress::Phase("Pre-check");
+
+    fs::path repo = startPath;
+    std::string origBranch;
+    std::map<std::string, std::string> head; // virtual branch heads for the conflict check
+
+    if (p.Run("Checking git", [&](std::vector<std::string>& d) {
+            GitOut g = RunGit(startPath, "--version");
+            if (g.code != 0)
+            {
+                d.push_back("git not found. Install Git for Windows: https://git-scm.com/download/win");
+                return StepStatus::Failed;
+            }
+            // "git version 2.45.1.windows.1" -> 2, 45   (merge-tree --write-tree needs 2.38+)
+            int major = 0, minor = 0;
+            std::string ver = g.First();
+            size_t sp = ver.rfind(' ');
+            if (sp != std::string::npos) ver = ver.substr(sp + 1);
+            sscanf_s(ver.c_str(), "%d.%d", &major, &minor);
+            if (major < 2 || (major == 2 && minor < 38))
+            {
+                d.push_back("Git " + ver + " is too old, 2.38 or newer is needed. Update Git for Windows.");
+                return StepStatus::Failed;
+            }
+            return StepStatus::Ok;
+        }) != StepStatus::Ok) return preFail();
+
+    if (p.Run("Locating repository", [&](std::vector<std::string>& d) {
+            GitOut g = RunGit(startPath, "rev-parse --show-toplevel");
+            if (g.code != 0 || g.First().empty())
+            {
+                d.push_back("Not a git repository: " + startPath.string());
+                return StepStatus::Failed;
+            }
+            repo = fs::path(g.First()).make_preferred();
+            d.push_back(repo.string());
+            return StepStatus::Ok;
+        }) != StepStatus::Ok) return preFail();
+
+    if (p.Run("Checking working tree is clean", [&](std::vector<std::string>& d) {
+            GitOut g = RunGit(repo, "status --porcelain -uno");
+            if (g.code != 0) { d = Tail(g.lines); return StepStatus::Failed; }
+            if (!g.lines.empty())
+            {
+                d.push_back("Working tree is not clean. Commit or stash your changes first.");
+                for (const auto& l : Tail(g.lines, 10)) d.push_back(l);
+                return StepStatus::Failed;
+            }
+            return StepStatus::Ok;
+        }) != StepStatus::Ok) return preFail();
+
+    if (p.Run("Reading current branch", [&](std::vector<std::string>& d) {
+            GitOut g = RunGit(repo, "symbolic-ref --short HEAD");
+            if (g.code != 0 || g.First().empty())
+            {
+                d.push_back("HEAD is detached. Check out a branch first.");
+                return StepStatus::Failed;
+            }
+            origBranch = g.First();
+            d.push_back(origBranch);
+            return StepStatus::Ok;
+        }) != StepStatus::Ok) return preFail();
+
+    if (p.Run("Fetching origin", [&](std::vector<std::string>& d) {
+            GitOut g = RunGit(repo, "fetch origin --prune --quiet");
+            if (g.code != 0)
+            {
+                d.push_back("git fetch origin failed.");
+                for (const auto& l : Tail(g.lines)) d.push_back(l);
+                return StepStatus::Failed;
+            }
+            return StepStatus::Ok;
+        }) != StepStatus::Ok) return preFail();
+
+    for (const auto& b : MERGE_BRANCHES)
+    {
+        if (p.Run("Verifying " + b, [&](std::vector<std::string>& d) {
+                GitOut local = RunGit(repo, "rev-parse --verify --quiet refs/heads/" + b);
+                if (local.code != 0 || local.Hash().empty())
+                {
+                    d.push_back("Local branch '" + b + "' does not exist.");
+                    return StepStatus::Failed;
+                }
+                head[b] = local.Hash();
+
+                GitOut remote = RunGit(repo, "rev-parse --verify --quiet refs/remotes/origin/" + b);
+                if (remote.code == 0)
+                {
+                    GitOut behind = RunGit(repo, "rev-list --count " + b + "..origin/" + b);
+                    if (behind.code == 0 && behind.First() != "0")
+                    {
+                        d.push_back("Local '" + b + "' is " + behind.First() + " commit(s) behind origin/" + b + ". Pull it first.");
+                        return StepStatus::Failed;
+                    }
+                }
+                return StepStatus::Ok;
+            }) != StepStatus::Ok) return preFail();
+    }
+
+    // --- Conflict check (in memory, nothing changes) ---------------------------
+    StepProgress::Phase("Conflict check");
+
+    bool anyConflict = false;
+    std::vector<std::string> conflictReport;
+    for (const auto& s : MERGE_STEPS)
+    {
+        StepStatus st = p.Run("Check  " + s.src + " -> " + s.dst, [&](std::vector<std::string>& d) {
+            GitOut mt = RunGit(repo, "merge-tree --write-tree --name-only " + head[s.dst] + " " + head[s.src]);
+            size_t treeIdx = mt.HashIndex();
+            if (mt.code == 1 && treeIdx != std::string::npos)
+            {
+                // Output: tree id, conflicting files, blank line, messages
+                conflictReport.push_back(s.src + " into " + s.dst + ":");
+                for (size_t i = treeIdx + 1; i < mt.lines.size() && !mt.lines[i].empty(); ++i)
+                {
+                    d.push_back(mt.lines[i]);
+                    conflictReport.push_back("    " + mt.lines[i]);
+                }
+                return StepStatus::Conflict;
+            }
+            if (mt.code != 0 || treeIdx == std::string::npos) { d = Tail(mt.lines); return StepStatus::Failed; }
+
+            // Virtual merge commit (objects only, no ref moves) so later steps see the history
+            // the real merge will produce. A conflicting step is skipped, so steps after a
+            // conflict are only an estimate.
+            GitOut ct = RunGit(repo, "commit-tree " + mt.lines[treeIdx] + " -p " + head[s.dst] + " -p " + head[s.src] +
+                                     " -m \"sim merge\"");
+            if (ct.code != 0 || ct.Hash().empty()) { d = Tail(ct.lines); return StepStatus::Failed; }
+            head[s.dst] = ct.Hash();
+            return StepStatus::Ok;
+        });
+        if (st == StepStatus::Failed) return preFail();
+        if (st == StepStatus::Conflict) anyConflict = true;
+    }
+
+    if (anyConflict)
+    {
+        std::cout << "\n" << COL_YELLOW << "  CONFLICT found. Steps and files:" << COL_RESET << "\n";
+        for (const auto& l : conflictReport) std::cout << "    " << l << "\n";
+        std::cout << COL_RED << "\n  [!] Nothing was merged. Resolve the conflicts and run again." << COL_RESET << "\n";
+        return false;
+    }
+
+    // --- Local merges ------------------------------------------------------------
+    StepProgress::Phase("Merge");
+
+    for (const auto& s : MERGE_STEPS)
+    {
+        StepStatus st = p.Run("Merge  " + s.src + " -> " + s.dst, [&](std::vector<std::string>& d) {
+            GitOut sw = RunGit(repo, "switch --quiet " + s.dst);
+            if (sw.code != 0) { d = Tail(sw.lines); return StepStatus::Failed; }
+            GitOut mg = RunGit(repo, "merge --no-edit --quiet " + s.src);
+            if (mg.code != 0)
+            {
+                RunGit(repo, "merge --abort");
+                d = Tail(mg.lines);
+                d.push_back("Unexpected conflict merging " + s.src + " into " + s.dst + ". Aborted this merge.");
+                return StepStatus::Failed;
+            }
+            return StepStatus::Ok;
+        });
+        if (st != StepStatus::Ok)
+        {
+            RunGit(repo, "switch --quiet " + origBranch);
+            std::cout << "\n" << COL_RED << "  [!] Merge stopped. Earlier merges stay applied. "
+                      << "Resolve the conflict and run again." << COL_RESET << "\n";
+            return false;
+        }
+    }
+
+    if (p.Run("Switching back to " + origBranch, [&](std::vector<std::string>& d) {
+            GitOut sw = RunGit(repo, "switch --quiet " + origBranch);
+            if (sw.code != 0) { d = Tail(sw.lines); return StepStatus::Failed; }
+            return StepStatus::Ok;
+        }) != StepStatus::Ok) return false;
+
+    // --- Push ------------------------------------------------------------------
+    StepProgress::Phase("Push");
+
+    for (const auto& b : MERGE_PUSH_BRANCHES)
+    {
+        if (p.Run("Push   " + b, [&](std::vector<std::string>& d) {
+                GitOut ps = RunGit(repo, "push origin " + b);
+                if (ps.code != 0) { d = Tail(ps.lines); return StepStatus::Failed; }
+                return StepStatus::Ok;
+            }) != StepStatus::Ok)
+        {
+            std::cout << "\n" << COL_RED << "  [!] Push failed. Local merges are kept." << COL_RESET << "\n";
+            return false;
+        }
+    }
+
+    std::cout << "\n" << COL_GREEN << "  All merges done and pushed." << COL_RESET << "\n";
+    return true;
+}
+
+// ----------------------------------------------------------------
 // UI
 // ----------------------------------------------------------------
 
@@ -1072,6 +1537,7 @@ void PrintMenu(const std::vector<GroupInfo>& groups, const fs::path& startPath)
     std::cout << COL_YELLOW << "  ud" << COL_RESET << " - Build editor (DebugGame)\n";
     std::cout << COL_YELLOW << "  ut" << COL_RESET << " - Build game (Test)\n";
     std::cout << COL_YELLOW << "  us" << COL_RESET << " - Build game (Shipping)\n";
+    std::cout << COL_YELLOW << "  m" << COL_RESET << "  - Merge branches (check -> merge -> push)\n";
     std::cout << COL_YELLOW << "  r" << COL_RESET << "  - Refresh\n";
     std::cout << COL_YELLOW << "  q" << COL_RESET << "  - Quit\n";
     std::cout << "\n";
@@ -1152,6 +1618,14 @@ static CmdResult RunCommand(const std::string& cmd, std::vector<GroupInfo>& grou
         return CmdResult::Ok;
     }
 
+    if (cmd == "m")
+    {
+        std::cout << "\n";
+        bool ok = false;
+        try { ok = MergeBranches(startPath); } catch (...) {}
+        return ok ? CmdResult::Ok : CmdResult::Failed;
+    }
+
     // u = editor Development, ud = editor DebugGame, ut/us = game Test/Shipping
     if (IsBuildCommand(cmd))
     {
@@ -1221,7 +1695,7 @@ int main()
             std::string cmd = steps.empty() ? std::string() : steps[0];
             CmdResult res = RunCommand(cmd, groups, startPath, /*strict*/ false);
             if (res == CmdResult::Quit) break;
-            if (IsBuildCommand(cmd)) PauseForEnter();
+            if (IsBuildCommand(cmd) || cmd == "m") PauseForEnter();
             continue;
         }
 
